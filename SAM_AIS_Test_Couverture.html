@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>SAM · Test couverture AIS</title>
+<style>
+body{margin:0;padding:14px;background:#071925;color:#e6f2f7;font:16px/1.4 -apple-system,Helvetica,Arial,sans-serif}
+h1{font-size:21px;margin:0 0 6px}.n{color:#9fb7c4;font-size:14px;margin:0 0 10px}
+.box{background:#102e43;border:1px solid #2a5870;border-radius:10px;padding:10px;margin-bottom:10px}
+button{font-size:16px;padding:12px 14px;margin:4px 6px 4px 0;border:0;border-radius:10px;background:#2f8fb8;color:#fff}button.alt{background:#34576b}button:disabled{opacity:.5}
+input{font-size:16px;padding:8px;width:80px;border-radius:8px;border:1px solid #2a5870;background:#071925;color:#e6f2f7}
+.k{color:#9fd0e6}ul{margin:6px 0;padding-left:18px}.sc{overflow-x:auto}table{border-collapse:collapse;font-size:13px;min-width:100%}th,td{border-bottom:1px solid #1d4358;padding:4px 6px;text-align:left;white-space:nowrap}th{color:#9fd0e6}
+#log div{font-size:13px;border-bottom:1px solid #1d4358;padding:2px 0}#diag{color:#ffb74d}textarea{width:100%;box-sizing:border-box;background:#071925;color:#e6f2f7;border:1px solid #2a5870;border-radius:8px;font-size:12px}
+</style></head><body>
+<h1>SAM · Test de couverture AIS</h1>
+<p class="n">Page indépendante, sans lien avec SAM. Flux Open Waters /v1/stream (anonyme, sans clé). Les données de la source AISStream sont ignorées. Aide à la vigilance : pas un anticollision, absence de navire ≠ zone libre.</p>
+<div class="box"><label>Rayon des zones (NM) <input id="rad" type="number" min="3" max="40" value="15" inputmode="decimal"></label><div id="areaInfo" class="n"></div>
+<button id="go">Démarrer</button><button id="stop" class="alt">Arrêter</button><button id="reset" class="alt">Réinitialiser</button><div class="n">Garde cette page au premier plan, écran allumé.</div></div>
+<div class="box"><b>Connexion</b><ul id="steps"></ul><div id="diag"></div></div>
+<div class="box"><b>Synthèse (messages réellement reçus)</b><div id="sum"></div></div>
+<div id="zones"></div>
+<div class="box"><b>Navires reçus</b><div class="sc"><table id="tv"></table></div></div>
+<div class="box"><b>Stations et sources</b><div class="sc"><table id="ts"></table></div></div>
+<div class="box"><b>Interruptions et connexions</b><div id="log"></div></div>
+<div class="box"><button id="copy">Copier le rapport</button><button id="dl" class="alt">Télécharger (JSON)</button><textarea id="rep" readonly rows="6"></textarea></div>
+<script>
+var Core=(function(){
+var FRAME_GAP=90000,ZONE_GAP=300000;
+var ZONES=[{id:'jard',name:'Jard-sur-Mer',lat:46.417,lon:-1.583},{id:'sables',name:'Les Sables-d’Olonne',lat:46.495,lon:-1.790},{id:'re',name:'Île de Ré',lat:46.200,lon:-1.400}];
+var BUCKETS=['récente (< 1 min)','vigilance (1–5 min)','ancienne (5–15 min)','périmée (> 15 min)'];
+function boxOf(z,r){var a=r/60,o=r/(60*Math.cos(z.lat*Math.PI/180));return [z.lat-a,z.lon-o,z.lat+a,z.lon+o];}
+function area(b){return (b[2]-b[0])*(b[3]-b[1]);}
+function inBox(la,lo,b){return la>=b[0]&&la<=b[2]&&lo>=b[1]&&lo<=b[3];}
+function nearestZone(la,lo,r){var best=-1,bd=1e9;ZONES.forEach(function(z,i){var a=(la-z.lat)*60,o=(lo-z.lon)*60*Math.cos(z.lat*Math.PI/180),d=Math.sqrt(a*a+o*o);if(d<=r&&d<bd){bd=d;best=i;}});return best;}
+function bucket(s){return s<60?0:s<300?1:s<900?2:3;}
+function deep(o,k,d){d=d||0;if(!o||typeof o!=='object'||d>4)return undefined;if(typeof o[k]!=='undefined'&&typeof o[k]!=='object')return o[k];for(var x in o){var r=deep(o[x],k,d+1);if(r!==undefined)return r;}return undefined;}
+function findName(m){var n=deep(m,'Name');if(typeof n!=='string'||!n.trim())n=deep(m,'ShipName');return (typeof n==='string')?n.trim():'';}
+function motion(m){var s=deep(m,'Sog'),c=deep(m,'Cog');return {sog:(typeof s==='number'&&s<102.3)?s:null,cog:(typeof c==='number'&&c<360)?c:null};}
+function newState(r){var S={r:r,boxes:ZONES.map(function(z){return boxOf(z,r);}),t0:Date.now(),frames:0,lastFrameT:0,real:0,excluded:0,synth:0,nopos:0,other:0,welcome:null,acked:false,firstRealAt:null,errors:[],gaps:[],conn:[],hidden:[],vessels:{},stations:{},zones:{},msgTypes:{}};ZONES.forEach(function(z){S.zones[z.id]={msgs:0,vessels:{},last:0,gaps:[]};});return S;}
+function ingest(S,f,now){
+ S.frames++;
+ if(S.lastFrameT&&now-S.lastFrameT>FRAME_GAP)S.gaps.push({from:S.lastFrameT,to:now});
+ S.lastFrameT=now;
+ var t=f&&f.type;
+ if(t==='welcome'){S.welcome=f;return 'welcome';}
+ if(t==='ack'){S.acked=true;return 'ack';}
+ if(t==='error'){S.errors.push({t:now,msg:String(f.error||'')});return 'error';}
+ if(t!=='event'){S.other++;return 'autre';}
+ var src=String(f.source||''),st=String(f.station||'');
+ if(/aisstream/i.test(src)||/aisstream/i.test(st)){S.excluded++;return 'exclu';}
+ var key=(src||'?')+' | '+(st||'?');
+ var sx=S.stations[key]||(S.stations[key]={src:src,station:st,msgs:0,synth:0,vessels:{},last:0});
+ if(f.synthesized===true){S.synth++;sx.synth++;return 'reconstitue';}
+ var mmsi=String(f.mmsi||'');
+ if(!mmsi){S.other++;return 'autre';}
+ S.real++;if(S.firstRealAt===null)S.firstRealAt=now;
+ var mt=f.msg_type||'?';S.msgTypes[mt]=(S.msgTypes[mt]||0)+1;
+ sx.msgs++;sx.last=now;sx.vessels[mmsi]=1;
+ var et=Date.parse(f.time);if(!isFinite(et))et=now;
+ var v=S.vessels[mmsi]||(S.vessels[mmsi]={mmsi:mmsi,name:'',zones:{},n:0,lat:null,lon:null,sog:null,cog:null,posT:0,recv:0,keys:{}});
+ v.n++;v.recv=now;v.keys[key]=1;
+ var nm=findName(f.message);if(nm)v.name=nm;
+ var hasPos=typeof f.lat==='number'&&typeof f.lon==='number';
+ if(!hasPos){S.nopos++;return 'reel';}
+ v.lat=f.lat;v.lon=f.lon;
+ if(/Position|LongRange|BaseStation/.test(mt)){if(et>v.posT)v.posT=et;var m=motion(f.message);if(m.sog!==null)v.sog=m.sog;if(m.cog!==null)v.cog=m.cog;}
+ var zi=nearestZone(f.lat,f.lon,S.r);if(zi>=0){var z=ZONES[zi],zs=S.zones[z.id];v.zones[z.id]=1;zs.vessels[mmsi]=1;zs.msgs++;if(zs.last&&now-zs.last>ZONE_GAP)zs.gaps.push({from:zs.last,to:now});zs.last=now;}
+ return 'reel';
+}
+function summary(S,now){
+ var zones=ZONES.map(function(z){var zs=S.zones[z.id],b=[0,0,0,0],ids=Object.keys(zs.vessels);ids.forEach(function(m){var v=S.vessels[m];b[v.posT?bucket((now-v.posT)/1000):3]++;});var g=zs.gaps.slice();if(zs.last&&now-zs.last>ZONE_GAP)g.push({from:zs.last,to:now,ongoing:true});return {id:z.id,name:z.name,vessels:ids.length,msgs:zs.msgs,lastAgeS:zs.last?(now-zs.last)/1000:null,buckets:b,gaps:g};});
+ var vessels=Object.keys(S.vessels).map(function(m){var v=S.vessels[m];return {mmsi:v.mmsi,name:v.name,zones:Object.keys(v.zones),n:v.n,lat:v.lat,lon:v.lon,sog:v.sog,cog:v.cog,posAgeS:v.posT?(now-v.posT)/1000:null,recvAgoS:(now-v.recv)/1000,sources:Object.keys(v.keys)};}).sort(function(a,b){return (a.posAgeS===null?1e12:a.posAgeS)-(b.posAgeS===null?1e12:b.posAgeS);});
+ var stations=Object.keys(S.stations).map(function(k){var s=S.stations[k];return {key:k,msgs:s.msgs,synth:s.synth,vessels:Object.keys(s.vessels).length,lastAgoS:s.last?(now-s.last)/1000:null};}).sort(function(a,b){return b.msgs-a.msgs;});
+ var gaps=S.gaps.slice();if(S.lastFrameT&&now-S.lastFrameT>FRAME_GAP)gaps.push({from:S.lastFrameT,to:now,ongoing:true});
+ return {durS:(now-S.t0)/1000,frames:S.frames,real:S.real,excluded:S.excluded,synth:S.synth,nopos:S.nopos,other:S.other,welcome:S.welcome,acked:S.acked,firstRealAfterS:S.firstRealAt?(S.firstRealAt-S.t0)/1000:null,zones:zones,vessels:vessels,stations:stations,gaps:gaps,conn:S.conn,hidden:S.hidden,errors:S.errors,msgTypes:S.msgTypes,r:S.r};
+}
+function fmtAge(s){if(s===null||s===undefined)return '—';s=Math.round(s);if(s<60)return s+' s';if(s<3600)return Math.floor(s/60)+' min '+('0'+(s%60)).slice(-2)+' s';return Math.floor(s/3600)+' h '+('0'+Math.floor(s%3600/60)).slice(-2)+' min';}
+function report(S,now){
+ var u=summary(S,now),L=[];
+ L.push('RAPPORT TEST COUVERTURE AIS · Open Waters /v1/stream (anonyme) · source AISStream exclue');
+ L.push('Début '+new Date(S.t0).toISOString()+' · durée '+fmtAge(u.durS)+' · rayon des zones '+S.r+' NM');
+ L.push('Bienvenue reçu : '+(u.welcome?'oui '+JSON.stringify(u.welcome.limits||{}):'NON')+' · abonnement accepté : '+(u.acked?'oui':'NON')+' · 1er message réel après : '+fmtAge(u.firstRealAfterS));
+ L.push('Trames '+u.frames+' · messages réels '+u.real+' · exclus AISStream '+u.excluded+' · reconstitués/instantané (non comptés) '+u.synth+' · sans position '+u.nopos+' · autres '+u.other);
+ L.push('Types : '+JSON.stringify(u.msgTypes));
+ u.zones.forEach(function(z){L.push('ZONE '+z.name+' : '+z.vessels+' navires, '+z.msgs+' messages, dernier il y a '+fmtAge(z.lastAgeS)+' · fraîcheur '+z.buckets.map(function(n,i){return BUCKETS[i].split(' ')[0]+' '+n;}).join(', ')+' · silences > 5 min : '+z.gaps.length+(z.gaps.length?' (max '+fmtAge(Math.max.apply(null,z.gaps.map(function(g){return (g.to-g.from)/1000;})))+')':''));});
+ L.push('Silences du flux > 90 s : '+u.gaps.length+' · connexions : '+u.conn.map(function(c){return new Date(c.t).toISOString().slice(11,19)+' '+c.ev+(c.code?' '+c.code:'');}).join(' ; '));
+ L.push('Page en arrière-plan : '+u.hidden.length+' fois, '+fmtAge(u.hidden.reduce(function(a,h){return a+(h.to-h.from)/1000;},0)));
+ L.push('STATIONS :');u.stations.forEach(function(s){L.push(' - '+s.key+' : '+s.msgs+' msg, '+s.vessels+' navires'+(s.synth?', '+s.synth+' reconstitués':''));});
+ L.push('NAVIRES (30 premiers) :');u.vessels.slice(0,30).forEach(function(v){L.push(' - '+v.mmsi+' '+(v.name||'(nom inconnu)')+' · '+v.zones.join('/')+' · position il y a '+fmtAge(v.posAgeS)+' · '+v.n+' msg · '+v.sources.join(', '));});
+ return L.join('\n');
+}
+var api={ZONES:ZONES,BUCKETS:BUCKETS,boxOf:boxOf,area:area,newState:newState,ingest:ingest,summary:summary,report:report,fmtAge:fmtAge,bucket:bucket};
+if(typeof module!=='undefined')module.exports=api;
+return api;
+})();
+
+</script>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i);};
+var WS_URL='wss://ais.openwaters.io/v1/stream',MAX_FAIL=3;
+var S=null,ws=null,running=false,fails=0,backoff=10,rt=null,tick=null,wl=null,hiddenAt=null,t_open=0;
+function el(tag,txt,cls){var e=document.createElement(tag);if(txt!==undefined)e.textContent=txt;if(cls)e.className=cls;return e;}
+function clear(n){while(n.firstChild)n.removeChild(n.firstChild);}
+function hhmmss(t){return new Date(t).toISOString().slice(11,19);}
+function radius(){var r=parseFloat($('rad').value);return isFinite(r)?Math.min(40,Math.max(3,r)):15;}
+function areaTxt(){var r=radius(),a=Core.ZONES.map(function(z){return Core.area(Core.boxOf(z,r));}).reduce(function(x,y){return x+y;},0);$('areaInfo').textContent='Surface abonnée : '+a.toFixed(2)+' sq° (limite anonyme : 100). Zones attribuées au centre le plus proche.';return a;}
+function log(msg){var d=el('div',hhmmss(Date.now())+'  '+msg);$('log').insertBefore(d,$('log').firstChild);while($('log').childNodes.length>60)$('log').removeChild($('log').lastChild);}
+function conn(ev,code){if(S)S.conn.push({t:Date.now(),ev:ev,code:code});log('Connexion : '+ev+(code?' (code '+code+')':''));}
+function lock(){try{if(navigator.wakeLock&&!wl){navigator.wakeLock.request('screen').then(function(l){wl=l;l.addEventListener('release',function(){wl=null;});}).catch(function(){});}}catch(e){}}
+function connect(){
+ if(ws||!running)return;
+ if(areaTxt()>=100){$('diag').textContent='Surface trop grande pour l’accès anonyme.';running=false;return;}
+ try{ws=new WebSocket(WS_URL);}catch(e){$('diag').textContent='WebSocket indisponible dans ce navigateur.';running=false;return;}
+ var mine=ws,t0=Date.now();
+ var wd=setTimeout(function(){if(mine===ws&&!S.welcome)$('diag').textContent='Aucune trame de bienvenue après 15 s : le navigateur n’a pas pu ouvrir le flux (réseau, accès refusé depuis un navigateur ou depuis un fichier local, ou limite atteinte).';},15000);
+ ws.onopen=function(){conn('ouvert');ws.send(JSON.stringify({type:'subscribe',bbox:S.boxes}));};
+ ws.onmessage=function(e){var f;try{f=JSON.parse(e.data);}catch(x){return;}var c=Core.ingest(S,f,Date.now());if(c==='welcome'){fails=0;backoff=10;log('Bienvenue reçu · limites '+JSON.stringify(f.limits||{}));}else if(c==='ack')log('Abonnement accepté');else if(c==='error')log('Erreur serveur : '+f.error);};
+ ws.onerror=function(){if(S)S.conn.push({t:Date.now(),ev:'erreur'});};
+ ws.onclose=function(e){clearTimeout(wd);if(mine!==ws)return;ws=null;conn('fermé',e.code);if(!running)return;
+  if(!S.welcome){fails++;if(fails>=MAX_FAIL){running=false;$('diag').textContent='Échec de connexion '+fails+' fois de suite (code '+e.code+') : arrêt automatique pour respecter les limites du service. Note-le dans le rapport.';stopUi();return;}}
+  if(e.code===1008){running=false;$('diag').textContent='Refusé par le serveur (1008) : limite atteinte ou client trop lent. Arrêt.';stopUi();return;}
+  log('Nouvelle tentative dans '+backoff+' s');rt=setTimeout(connect,backoff*1000);backoff=Math.min(60,backoff*2);};
+}
+function start(){if(running)return;S=Core.newState(radius());running=true;fails=0;backoff=10;$('diag').textContent='';clear($('log'));areaTxt();lock();connect();clearInterval(tick);tick=setInterval(render,1000);$('go').disabled=true;render();}
+function stopUi(){clearInterval(tick);tick=null;$('go').disabled=false;render();$('rep').value=S?Core.report(S,Date.now()):'';}
+function stop(){running=false;clearTimeout(rt);if(ws){var w=ws;ws=null;try{w.close();}catch(e){}conn('arrêté par l’utilisateur');}stopUi();try{if(wl)wl.release();}catch(e){}}
+function reset(){stop();S=null;clear($('log'));$('diag').textContent='';$('rep').value='';render();}
+function table(t,head,rows){clear(t);var h=el('tr');head.forEach(function(x){h.appendChild(el('th',x));});t.appendChild(h);rows.forEach(function(r){var tr=el('tr');r.forEach(function(c){tr.appendChild(el('td',c));});t.appendChild(tr);});}
+function ok(b){return b?'✔':'…';}
+function render(){
+ areaTxt();
+ var u=S?Core.summary(S,Date.now()):null;
+ var st=$('steps');clear(st);
+ [['Flux ouvert',S&&S.conn.some(function(c){return c.ev==='ouvert';})],['Bienvenue reçu'+(u&&u.welcome?' · limites '+JSON.stringify(u.welcome.limits||{}):''),u&&u.welcome],['Abonnement accepté',u&&u.acked],['Premier message réel'+(u&&u.firstRealAfterS!==null?' après '+Core.fmtAge(u.firstRealAfterS):''),u&&u.firstRealAfterS!==null]].forEach(function(x){st.appendChild(el('li',ok(x[1])+' '+x[0]));});
+ var sm=$('sum');clear(sm);
+ if(!u){sm.textContent='Pas de test en cours.';}else{
+  [['Durée',Core.fmtAge(u.durS)],['Messages réels (AIS reçus)',u.real+(u.durS>0?' · '+(u.real/u.durS*60).toFixed(1)+' / min':'')],['Exclus (source AISStream)',u.excluded],['Reconstitués / instantané (non comptés)',u.synth],['Sans position',u.nopos],['Trames totales',u.frames],['Silences du flux > 90 s',u.gaps.length],['Page en arrière-plan',u.hidden.length+' fois']].forEach(function(x){var d=el('div');d.appendChild(el('b',x[0]+' : '));d.appendChild(document.createTextNode(String(x[1])));sm.appendChild(d);});}
+ var zs=$('zones');clear(zs);
+ (u?u.zones:Core.ZONES.map(function(z){return {name:z.name,vessels:0,msgs:0,lastAgeS:null,buckets:[0,0,0,0],gaps:[]};})).forEach(function(z){
+  var b=el('div',undefined,'box');b.appendChild(el('b',z.name));
+  [['Navires distincts',z.vessels],['Messages',z.msgs],['Dernier message',z.lastAgeS===null?'—':'il y a '+Core.fmtAge(z.lastAgeS)],['Fraîcheur des positions',z.buckets.map(function(n,i){return Core.BUCKETS[i].split(' ')[0]+' '+n;}).join(' · ')],['Silences > 5 min',z.gaps.length+(z.gaps.length?' (dernier : '+Core.fmtAge((z.gaps[z.gaps.length-1].to-z.gaps[z.gaps.length-1].from)/1000)+(z.gaps[z.gaps.length-1].ongoing?', en cours':'')+')':'')]].forEach(function(x){var d=el('div');d.appendChild(el('span',x[0]+' : ','k'));d.appendChild(document.createTextNode(String(x[1])));b.appendChild(d);});
+  zs.appendChild(b);});
+ table($('tv'),['MMSI','Nom','Zone','Position il y a','Vit./cap','Msg','Source · station'],(u?u.vessels.slice(0,60):[]).map(function(v){return [v.mmsi,v.name||'—',v.zones.join('/')||'hors zone',v.posAgeS===null?'—':Core.fmtAge(v.posAgeS)+' · '+Core.BUCKETS[Core.bucket(v.posAgeS)].split(' ')[0],(v.sog===null?'—':v.sog.toFixed(1)+' nd')+' / '+(v.cog===null?'—':Math.round(v.cog)+'°'),v.n,v.sources.join(', ')];}));
+ table($('ts'),['Source · station','Messages','Navires','Reconstitués','Dernier'],(u?u.stations:[]).map(function(s){return [s.key,s.msgs,s.vessels,s.synth,s.lastAgoS===null?'—':'il y a '+Core.fmtAge(s.lastAgoS)];}));
+}
+document.addEventListener('visibilitychange',function(){if(!S)return;if(document.visibilityState==='hidden'){hiddenAt=Date.now();}else if(hiddenAt){S.hidden.push({from:hiddenAt,to:Date.now()});log('Page restée en arrière-plan '+Core.fmtAge((Date.now()-hiddenAt)/1000)+' : les mesures de cette période ne sont pas fiables.');hiddenAt=null;if(running)lock();}});
+$('go').onclick=start;$('stop').onclick=stop;$('reset').onclick=reset;$('rad').oninput=areaTxt;
+$('copy').onclick=function(){var t=S?Core.report(S,Date.now()):'Aucun test.';$('rep').value=t;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){log('Rapport copié.');},function(){$('rep').select();});}else{$('rep').select();}};
+$('dl').onclick=function(){if(!S)return;var o=Core.summary(S,Date.now());o.rapport=Core.report(S,Date.now());var a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(o,null,1)],{type:'application/json'}));a.download='test_ais_'+new Date().toISOString().slice(0,16).replace(/[:T]/g,'-')+'.json';document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},1500);};
+window.addEventListener('pagehide',function(){if(ws)try{ws.close();}catch(e){}});
+render();
+})();
+
+</script></body></html>
